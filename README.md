@@ -17,10 +17,12 @@ to them. Anyone can then run their own server, open to whoever they want to play
 with: no EA, and no single server everything depends on.
 
 The pieces the game needs are already here: the lobby, rooms, games, the player list,
-gamertags, and stats and leaderboards (still in progress). For now it only works on a
-LAN. Running a community server over the internet still needs NAT traversal (players
-race peer to peer) and some kind of accounts (see [Limitations](#limitations)).
-Contributions toward that are welcome.
+gamertags, and stats and leaderboards (still in progress). For now it works on a LAN,
+or over a VPN that puts everyone on the same virtual LAN (see
+[Playing remotely](#playing-remotely-tailscale-vpn-or-vps)). Running an open community
+server over the internet still needs NAT traversal (players race peer to peer) and
+some kind of accounts (see [Limitations](#limitations)). Contributions toward that are
+welcome.
 
 ## No PC? A phone can host
 
@@ -33,7 +35,8 @@ as well.
 ## Requirements
 
 - Python 3.8 or newer. It only uses the standard library: nothing to install.
-- The PC and the phones on the same network (same Wi-Fi, or wired to the same router).
+- The PC and the phones on the same network (same Wi-Fi, or wired to the same router),
+  or on the same VPN (see [Playing remotely](#playing-remotely-tailscale-vpn-or-vps)).
 - NFSMW Recompiled with the native engine on each phone.
 
 ## Usage
@@ -119,6 +122,129 @@ the app, or press Play, it connects to TCP **10902** and sends one line,
 You can try it by hand with any TCP client, e.g. `ncat 10.0.0.2 10902` and type
 `GAMERTAG victor`.
 
+## Playing remotely (Tailscale, VPN or VPS)
+
+> **Not tested yet.** Everything here is on a LAN. This section is what the server and
+> the game's network code say should work over a VPN. If you try it, please report how
+> it went.
+
+### Which ports
+
+| Where | Port | Protocol | What for | Needed remotely? |
+|---|---|---|---|---|
+| Server (PC or VPS) | 30960 | TCP | Directory: the game asks where the lobby is | Yes |
+| Server | 10901 | TCP | Lobby: rooms, games, player list | Yes |
+| Server | 10902 | TCP | Gamertag check from the app | Yes |
+| Server | 10902 | UDP | **Search the network** in the app | No: it's a broadcast and doesn't cross a VPN. Add the server by hand |
+| Every phone | 3658 | UDP | The race, phone to phone | Yes: each phone must reach every other phone |
+| Every phone | 6000 | UDP | Voice, phone to phone | Only for voice chat |
+
+With a VPN you **don't forward anything on your home router**. The server's ports only
+have to be open to the VPN's network, never to the internet.
+
+### Why a plain VPS doesn't work, and the rule to follow
+
+The server only runs the lobby. The race goes **directly from phone to phone**: each
+phone tells the others its own IP, and they send the race to that IP on UDP 3658.
+
+The game finds "its own IP" by asking Android which network leads to the internet.
+That's the phone's **default route**. On Wi-Fi it's something like `192.168.1.20`,
+which nobody outside your house can reach. So:
+
+- **A server on a public VPS with no VPN doesn't work.** The lobby connects, but each
+  phone tells the others its home Wi-Fi IP and the race never connects.
+- **The VPN must be the default route on every phone.** Then the phone's own IP is its
+  VPN IP, which the other phones can reach. With Tailscale that means using an **exit
+  node**. With WireGuard it's a full tunnel (`AllowedIPs = 0.0.0.0/0`).
+
+That IP also makes the player's ID (the XUID is built from it), so it keeps two phones
+from different homes with the same Wi-Fi IP from clashing.
+
+You can check it in the server log. In each phone's `auth` line, `XUID` ends with the
+IP the game is using, in hex. For a Tailscale IP (`100.x.x.x`) those last 8 digits
+start with `64`. If they start with `c0a8` (`192.168…`), that phone isn't sending
+everything through the VPN and won't connect to the others' races.
+
+### Option 1: Tailscale (the easiest)
+
+1. Install [Tailscale](https://tailscale.com/download) on the PC that runs the server
+   and on **every phone**. Everyone must be in the **same tailnet**: invite your
+   friends as users of your tailnet. Sharing only the PC with them isn't enough,
+   because the phones also have to reach each other.
+2. Turn the PC into an exit node. Run `tailscale up --advertise-exit-node` (on
+   Windows, the tray icon's **Exit node → Run exit node**), then approve it in the
+   admin console (**Machines → … → Edit route settings → Use as exit node**).
+3. On each phone, in the Tailscale app, pick that PC as the **exit node**. While it's
+   on, that phone's internet traffic goes through your PC. Traffic between phones
+   still goes directly between them.
+4. Find the PC's Tailscale IP with `tailscale ip -4` (e.g. `100.101.102.103`) and start
+   the server with it:
+
+   ```
+   python ea_server.py --ip 100.101.102.103
+   ```
+
+5. On each phone, add the server **by hand** with that `100.x` IP (search won't find
+   it) and use a different gamertag on each.
+6. If Windows blocks it, open the server ports on every network profile (Tailscale's
+   network is often marked as public):
+
+   ```
+   netsh advfirewall firewall add rule name="NFSMW lobby" dir=in action=allow protocol=TCP localport=30960,10901,10902
+   ```
+
+Tailscale tries to connect the phones directly. When it can't, it relays the traffic
+through its servers (DERP), and the race gets laggy. `tailscale ping <other phone>`
+from the PC tells you whether a phone is connected `direct` or via `DERP`.
+
+### Option 2: a VPS with WireGuard
+
+The VPS is the meeting point: it runs the server and the VPN, and the phones' traffic
+passes through it.
+
+1. On the VPS, set up a WireGuard server (e.g. `10.8.0.1/24` on `wg0`) and give each
+   phone a peer with its own IP (`10.8.0.2`, `10.8.0.3`…).
+2. On each phone, in the WireGuard app, use a **full tunnel**:
+   `AllowedIPs = 0.0.0.0/0`, `Endpoint = <VPS public IP>:51820`.
+3. Let the phones reach each other through the VPS. Enable forwarding with
+   `sysctl -w net.ipv4.ip_forward=1`, plus NAT so they keep their internet access:
+
+   ```
+   iptables -t nat -A POSTROUTING -s 10.8.0.0/24 -o eth0 -j MASQUERADE
+   ```
+
+   With ufw, also allow phone-to-phone traffic: `ufw route allow in on wg0 out on wg0`.
+4. Open only WireGuard to the internet, and the server ports only on the VPN:
+
+   ```
+   ufw allow 51820/udp
+   ufw allow in on wg0 to any port 30960,10901,10902 proto tcp
+   ```
+
+5. Start the server on the VPS with its VPN IP, and add `10.8.0.1` by hand on the
+   phones:
+
+   ```
+   python3 ea_server.py --ip 10.8.0.1
+   ```
+
+Every race packet goes phone → VPS → phone, so pick a VPS close to all the players.
+
+### Other VPNs, and hosting on a phone
+
+Any VPN works if it meets three conditions:
+
+- Everyone is on the same virtual network.
+- The phones can reach each other on UDP 3658 (and 6000 for voice).
+- On every phone, the VPN is the default route.
+
+ZeroTier qualifies if you set up a default route through it. Many "gaming" VPNs don't
+have an Android app.
+
+A phone can also host over the VPN with **"Host on this phone"**. The app shows that
+phone's Wi-Fi IP, not its VPN IP, so the others have to add its VPN IP by hand (the
+host also needs the VPN as its default route).
+
 ## What's here
 
 | File | Purpose |
@@ -200,7 +326,9 @@ in `docs/diario/red-y-privilegios.md`.
 
 ## Limitations
 
-- A single LAN only. No NAT and no accounts. Only the stats persist between runs:
+- A single LAN only, or a VPN that acts as one (see
+  [Playing remotely](#playing-remotely-tailscale-vpn-or-vps)). No NAT traversal and no
+  accounts. Only the stats persist between runs:
   restarting the server makes the connected games lose their session, and you have
   to go back into Xbox Live.
 - If a phone goes to the background during a race, Android kills it and the other

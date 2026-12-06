@@ -520,9 +520,7 @@ class Server:
 
     def gcre(self, ses, fields):
         me = ses.persona or ses.name
-        self.next_id += 1
-        p = {
-            "IDENT": self.next_id,
+        settings = {
             "NAME": fields.get("NAME", me),
             "HOST": me,
             "PARAMS": fields.get("PARAMS", ""),
@@ -534,8 +532,20 @@ class Server:
             "MAXSIZE": fields.get("MAXSIZE", 4),
             "SEED": random.randint(1, 2**31 - 1),
             "WHEN": utc_text(),
-            "players": [ses],
         }
+        # After a race the host creates its game again. Whoever asked to join the
+        # old one meanwhile (gjoi, see there) is waiting: they come along and get
+        # their answer once this game has the host's Xbox session (gset).
+        waiting = []
+        old = ses.game
+        if old and old["HOST"] == me:
+            waiting = old.pop("waiting", [])
+        if old:
+            self.leave_game(ses)
+        self.next_id += 1
+        p = dict(settings, IDENT=self.next_id, players=[ses], waiting=waiting)
+        if waiting:
+            log(f"   gcre: {', '.join(w.persona or w.name for w in waiting)} waiting to join game {p['IDENT']}")
         self.games[p["NAME"]] = p
         ses.game = p
         # Then, its record with G = this game (see user_record()).
@@ -546,6 +556,25 @@ class Server:
         if not p:
             log(f"   gjoi: no game '{fields.get('NAME')}'")
             return [pack_message(b"gjoi", {}, sub=b"nfnd")]
+        if p.get("started") or not str(p.get("SESS", "")).startswith("$"):
+            # Not now: the answer waits for the host. A game that already raced
+            # (gsta): after a race a quicker guest asked to join the old game
+            # while the host was still on the results screen; its "I'm here"
+            # (mesg 42 EGS) went unheard, it never connected (LT=-1) and left
+            # the room 10 s later (glea FORCE=1, 2026-12-06). It joins the game
+            # the host creates next (gcre). A game without the host's Xbox session
+            # yet: with no SESS the joining player doesn't connect (see gset).
+            if ses in p["players"]:
+                p["players"].remove(ses)
+            ses.game = None
+            self.stop_waiting(ses)
+            p.setdefault("waiting", []).append(ses)
+            log(f"   gjoi: {ses.persona or ses.name} waits for game {p['NAME']}"
+                f" ({'already started' if p.get('started') else 'no SESS yet'})")
+            return []
+        return self.join_game(ses, p)
+
+    def join_game(self, ses, p):
         if ses not in p["players"]:
             p["players"].append(ses)
         ses.game = p
@@ -554,6 +583,24 @@ class Server:
         # record's SESS (sub_82542400). '+ses' is for when the host starts (gsta):
         # if it arrives earlier, it deletes its Xbox session.
         return [pack_message(b"gjoi", self.game_record(p, ses)), self.user_record(ses)]
+
+    def stop_waiting(self, ses, games=None):
+        """Takes ses out of every game's waiting list."""
+        for p in games or list(self.games.values()):
+            if ses in p.get("waiting", []):
+                p["waiting"].remove(ses)
+
+    def answer_waiting(self, p):
+        """The players waiting for game p get their gjoi answer, if p can take them."""
+        if p.get("started") or not str(p.get("SESS", "")).startswith("$"):
+            return
+        waiting, p["waiting"] = p.get("waiting", []), []
+        for w in waiting:
+            if not w.writer or w not in self.sessions:
+                continue
+            log(f"   gjoi (waited): {w.persona or w.name} joins game {p['IDENT']}")
+            for msg in self.join_game(w, p):
+                w.writer.write(msg)
 
     def gset(self, ses, fields):
         p = ses.game
@@ -566,9 +613,13 @@ class Server:
             if key != "NAME":
                 p[key] = value
         self.notify(p, skip=ses)
+        # Before the reply, so that the host's record already counts them.
+        self.answer_waiting(p)
         return [pack_message(b"gset", self.game_record(p, ses))]
 
     def leave_game(self, ses):
+        # Whoever was waiting to join a game doesn't any more (glea, gdel, or gone).
+        self.stop_waiting(ses)
         p = getattr(ses, "game", None)
         if not p:
             return
@@ -576,9 +627,14 @@ class Server:
             p["players"].remove(ses)
         ses.game = None
         if not p["players"] or p["HOST"] == (ses.persona or ses.name):
-            self.games.pop(p["NAME"], None)
+            if self.games.get(p["NAME"]) is p:
+                self.games.pop(p["NAME"])
             for j in p["players"]:
                 j.game = None
+            # The game is gone: those still waiting for it get their answer.
+            for w in p.pop("waiting", []):
+                if w.writer and w in self.sessions:
+                    w.writer.write(pack_message(b"gjoi", {}, sub=b"nfnd"))
             log(f"   game {p['NAME']} closed")
         else:
             self.notify(p)
@@ -596,6 +652,7 @@ class Server:
         p = ses.game
         if not p:
             return [pack_message(b"gsta", {})]
+        p["started"] = True
         self.notify(p, command=b"+ses")
         return [pack_message(b"gsta", {})]
 

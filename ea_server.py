@@ -68,6 +68,12 @@ def log(text):
         f.write(line + "\n")
 
 
+def utc_text():
+    """Now, the way the game writes times ("2026.12.05-22:56:33"), in UTC: the
+    game's clocks are UTC (see heartbeat)."""
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y.%m.%d-%H:%M:%S")
+
+
 def pack_message(command, fields=None, sub=b"\0\0\0\0"):
     body = b""
     if fields:
@@ -527,7 +533,7 @@ class Server:
             "MINSIZE": fields.get("MINSIZE", 2),
             "MAXSIZE": fields.get("MAXSIZE", 4),
             "SEED": random.randint(1, 2**31 - 1),
-            "WHEN": datetime.datetime.now().strftime("%Y.%m.%d-%H:%M:%S"),
+            "WHEN": utc_text(),
             "players": [ses],
         }
         self.games[p["NAME"]] = p
@@ -673,15 +679,38 @@ class Server:
 
     def uadm(self, ses, fields):
         # The host changes its room (parameters, flags): it is stored and the
-        # reply carries the new record.
+        # reply carries the new record. The race itself (track, laps, mode) is in
+        # PARAMS, so the others in the room have to get the new record too: they
+        # only had the one from when they joined ('+ust' on 'sele USERSET'), and
+        # when the host picked another race they loaded the old track (2026-11-22).
         room = self.rooms.get(ses.room)
-        if room:
-            room["N"] = fields.get("NAME", room["N"])
-            room["D"] = fields.get("DESC", room["D"])
-            room["P"] = fields.get("PARAMS", room["P"])
-            room["CF"] = fields.get("CUSTFLAGS", room["CF"])
-            return [pack_message(b"uadm", self.room_record(room))]
-        return [pack_message(b"uadm", {})]
+        if not room:
+            return [pack_message(b"uadm", {})]
+        before = self.room_record(room)
+        old_name = room["N"]
+        room["N"] = fields.get("NAME", room["N"])
+        room["D"] = fields.get("DESC", room["D"])
+        room["P"] = fields.get("PARAMS", room["P"])
+        room["CF"] = fields.get("CUSTFLAGS", room["CF"])
+        if room["N"] != old_name:
+            # Subscriptions go by room name: they follow it.
+            for o in self.sessions:
+                if old_name in o.sets:
+                    o.sets[room["N"]] = o.sets.pop(old_name)
+        # The joining player also asks for the room right after ujoi (usea
+        # NAME=<room> COUNT=1) and seems to take the race from that '+uss': with
+        # only '+ust' it still loaded the old track (2026-11-22). Both go out.
+        record = self.room_record(room)
+        if record != before:
+            for o in self.sessions:
+                if o is ses or not o.writer:
+                    continue
+                if room["N"] in o.sets or o.room == room["I"]:
+                    log(f"   +ust/+uss {room['N']} -> {o.persona or o.name}"
+                        f" (P={urllib.parse.unquote(room['P'])!r})")
+                    o.writer.write(pack_message(b"+ust", record))
+                    o.writer.write(pack_message(b"+uss", record))
+        return [pack_message(b"uadm", record)]
 
     def room_record(self, room):
         # The keys the game reads from the reply (sub_82825B28, in order):
@@ -844,11 +873,17 @@ class Server:
 
 async def heartbeat(writer, port):
     """The lobby server sends ~png every so often; with no traffic, the client
-    considers the connection dead after 60 s and goes back to the main menu."""
+    considers the connection dead after 60 s and goes back to the main menu.
+
+    REF is the server's clock, and the game sets its own network clock from it
+    (read as UTC). It has to be UTC: with the PC's local time (UTC-4 here), a
+    host that created its room before its first ~png sent the start time on
+    the phone's real UTC clock, and the others' countdown showed 14400+
+    seconds (2026-12-05)."""
     try:
         while True:
             await asyncio.sleep(20)
-            ref = datetime.datetime.now().strftime("%Y.%m.%d-%H:%M:%S")
+            ref = utc_text()
             writer.write(pack_message(b"~png", {"REF": ref, "TIME": 2}))
             await writer.drain()
     except (ConnectionError, asyncio.CancelledError):
@@ -887,12 +922,16 @@ async def handle_client(reader, writer, server, port):
                     log(f"[{port}] -> {r[:4].decode('latin-1')} {parse_fields(r[12:])}")
                     writer.write(r)
                 await writer.drain()
-    except ConnectionError as e:
-        log(f"[{port}] {e}")
-    if heartbeat_task:
-        heartbeat_task.cancel()
-    server.forget(ses)
-    server.sessions.discard(ses)
+    except OSError as e:
+        # Not only ConnectionError: a phone that drops off the Wi-Fi ends in
+        # WinError 121 (semaphore timeout), and that used to skip the cleanup
+        # below, leaving the player as a ghost in its room (2026-12-05).
+        log(f"[{port}] {peer[0]}:{peer[1]} {e}")
+    finally:
+        if heartbeat_task:
+            heartbeat_task.cancel()
+        server.forget(ses)
+        server.sessions.discard(ses)
     log(f"[{port}] {peer[0]}:{peer[1]} closed")
     writer.close()
 

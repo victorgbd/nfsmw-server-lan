@@ -59,6 +59,10 @@ NAME = socket.gethostname()
 # How long a checked gamertag stays held for the device that checked it (see
 # Server.reserve). Changed with --hold-minutes.
 HOLD_SECONDS = 10 * 60
+# Whether each player's address (MADDR / MA) is shown to the others with the IP
+# the server sees instead of the one the phone reports (see shown_maddr).
+# Turned off with --keep-addresses.
+REWRITE_ADDRESSES = True
 
 
 def log(text):
@@ -72,6 +76,54 @@ def utc_text():
     """Now, the way the game writes times ("2026.12.05-22:56:33"), in UTC: the
     game's clocks are UTC (see heartbeat)."""
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y.%m.%d-%H:%M:%S")
+
+
+def decode7(text):
+    """DirtySock's binary text: 7 bits per character (high bit set), least
+    significant bits first. Returns the bytes."""
+    out, acc, bits = bytearray(), 0, 0
+    for ch in text:
+        acc |= (ord(ch) & 0x7F) << bits
+        bits += 7
+        while bits >= 8:
+            out.append(acc & 0xFF)
+            acc >>= 8
+            bits -= 8
+    return bytes(out)
+
+
+def encode7(data):
+    out, acc, bits = [], 0, 0
+    for b in data:
+        acc |= b << bits
+        bits += 8
+        while bits >= 7:
+            out.append(chr(0x80 | (acc & 0x7F)))
+            acc >>= 7
+            bits -= 7
+    if bits:
+        out.append(chr(0x80 | acc))
+    return "".join(out)
+
+
+def maddr_with_ip(maddr, ip):
+    """MADDR ("$<XUID>^<XNADDR in binary text>") with the XNADDR's IP (its first
+    4 bytes, ina) set to `ip`. Unchanged if it can't be read.
+
+    What the phones send (2026-12-06): 36 bytes, ina = the phone's IP, then
+    zeros, the MAC 00:1D:D8 + the IP's last 3 bytes, zeros. The others send the
+    race to ina, port 3658 (XNetXnAddrToInAddr in the game's network code)."""
+    xuid, sep, text = maddr.partition("^")
+    try:
+        packed = socket.inet_aton(ip)
+    except OSError:
+        return maddr
+    if not sep:
+        return maddr
+    data = decode7(text)
+    if len(data) < 4 or encode7(data) != text:
+        return maddr
+    return xuid + sep + encode7(packed + data[4:])
 
 
 def pack_message(command, fields=None, sub=b"\0\0\0\0"):
@@ -103,6 +155,7 @@ class Session:
         self.game = None
         self.writer = writer
         self.maddr = ""
+        self.xuid = ""
         self.opparam = ""
         self.auxi = ""
         # Set by auth: until then `name` is only the placeholder.
@@ -502,7 +555,7 @@ class Server:
             f[f"OPID{i}"] = j.id
             f[f"ADDR{i}"] = j.ip
             f[f"LADDR{i}"] = j.ip
-            f[f"MADDR{i}"] = j.maddr
+            f[f"MADDR{i}"] = self.shown_maddr(j, viewer)
             f[f"OPPART{i}"] = 0
             f[f"OPPARAM{i}"] = j.opparam
             f[f"OPFLAG{i}"] = 0
@@ -686,8 +739,8 @@ class Server:
         for other in self.sessions:
             if other is not ses and other.room == room["I"] and other.writer:
                 log(f"   +usr {ses.persona or ses.name} -> {other.persona or other.name}")
-                other.writer.write(self.user_record(ses, b"+usr"))
-                reply.append(self.user_record(other, b"+usr"))
+                other.writer.write(self.user_record(ses, b"+usr", other))
+                reply.append(self.user_record(other, b"+usr", ses))
         reply.append(self.user_record(ses, b"+usr"))
         reply += self.notify_set(room, ses, ses)
         return reply
@@ -826,23 +879,40 @@ class Server:
         if ses.room is not None:
             for other in self.sessions:
                 if other is not ses and other.room == ses.room and other.writer:
-                    other.writer.write(self.user_record(ses, b"+usr"))
+                    other.writer.write(self.user_record(ses, b"+usr", other))
             reply.append(self.user_record(ses, b"+usr"))
             room = self.rooms.get(ses.room)
             if room:
                 reply += self.notify_set(room, ses, ses)
         return reply
 
-    def user_record(self, ses, command=b"+who"):
-        # The player's own record. The game uses it to build its entry in the
-        # peer-to-peer connection (sub_82548818): LA (local IP) and MA (the MADDR
-        # it sent in auth: "$<XUID>^<encoded XNADDR>"). Without MA, ConnApi is
+    def shown_maddr(self, ses, viewer):
+        """ses's MADDR as `viewer` gets it.
+
+        Each phone puts in it the IP of its default route, usually its home
+        Wi-Fi one, and the others send the race there. Over the internet (a
+        server on a VPS, Tailscale without an exit node) nobody else can reach
+        that IP, so the others get the IP the server sees instead: the one the
+        phone reaches the server from. On a LAN it's the same IP, so nothing
+        changes. Left as it is: for the phone itself, for a phone behind the
+        same IP (two phones in one house, seen from a VPS: they reach each other
+        at home), and for a loopback IP."""
+        if (not REWRITE_ADDRESSES or viewer is None or viewer is ses
+                or viewer.ip == ses.ip or ses.ip.startswith("127.")):
+            return ses.maddr
+        return maddr_with_ip(ses.maddr, ses.ip)
+
+    def user_record(self, ses, command=b"+who", viewer=None):
+        # The player's record, for `viewer` (None: for the player itself). The
+        # game uses it to build its entry in the peer-to-peer connection
+        # (sub_82548818): LA (local IP) and MA (the MADDR it sent in auth:
+        # "$<XUID>^<encoded XNADDR>", see shown_maddr). Without MA, ConnApi is
         # left with XUID 0 and ConnApiOnline fails.
         return pack_message(command, {
             "I": ses.id,
             "M": ses.name,
             "N": ses.persona or ses.name,
-            "MA": ses.maddr,
+            "MA": self.shown_maddr(ses, viewer),
             "A": ses.ip,
             "LA": ses.ip,
             # G: the game the player is in (its IDENT; 0 = none). The game reads it
@@ -869,6 +939,17 @@ class Server:
             # The app checks before letting the player in (CHECK_PORT); an older
             # app, or a race between two phones, still gets here.
             log(f"   warning: gamertag '{ses.name}' already in use by {other}")
+        # The XUID is made from the IP the phone reports. Over the internet two
+        # phones in different homes can have the same Wi-Fi IP, and so the same
+        # XUID: their race link would get mixed up.
+        xuid = fields.get("XUID", "")
+        twin = next((o for o in self.sessions if o is not ses and o.authenticated
+                     and o.ip != ses.ip and xuid and o.xuid == xuid), None)
+        ses.xuid = xuid
+        if twin:
+            log(f"   warning: {ses.name} ({ses.ip}) has the same XUID {xuid} as"
+                f" {twin.persona or twin.name} ({twin.ip}): their phones report the same"
+                f" IP; they may not see each other in a race (see the README, Playing remotely)")
         return [pack_message(b"auth", {
             "NAME": ses.name,
             "ADDR": ses.ip,
@@ -1064,17 +1145,23 @@ async def run(ip):
 
 
 def main():
-    global LOG, HOLD_SECONDS, NAME
-    ap = argparse.ArgumentParser(description="Minimal EA lobby server for the LAN.")
-    ap.add_argument("--ip", required=True, help="this PC's IP on the LAN (the one given in red_dns)")
+    global LOG, HOLD_SECONDS, NAME, REWRITE_ADDRESSES
+    ap = argparse.ArgumentParser(description="Minimal EA lobby server for the LAN (or a VPN, or a VPS).")
+    ap.add_argument("--ip", required=True,
+                    help="the IP the phones use to reach this server (the one given in red_dns):"
+                         " the LAN one, the VPN one, or the VPS's public one")
     ap.add_argument("--log", help=f"log file (default {LOG})")
     ap.add_argument("--hold-minutes", type=float, default=HOLD_SECONDS / 60,
                     help="how long a checked gamertag stays held for that device"
                          f" (default {HOLD_SECONDS // 60})")
     ap.add_argument("--name", default=NAME,
                     help=f"the name the app's server search shows (default: this PC's, {NAME})")
+    ap.add_argument("--keep-addresses", action="store_true",
+                    help="pass each phone's address on as the phone reports it, instead of with"
+                         " the IP the server sees (see the README, Playing remotely)")
     a = ap.parse_args()
     NAME = a.name.strip()[:24] or NAME
+    REWRITE_ADDRESSES = not a.keep_addresses
     HOLD_SECONDS = a.hold_minutes * 60
     if a.log:
         LOG = pathlib.Path(a.log).resolve()
